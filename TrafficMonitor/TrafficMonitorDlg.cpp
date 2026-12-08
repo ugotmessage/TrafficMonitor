@@ -18,6 +18,14 @@
 #include "WineTaskbarDlg.h"
 #include "TaskbarHelper.h"
 #include "SkinManager.h"
+#include <wtsapi32.h>
+#pragma comment(lib, "Wtsapi32.lib")
+
+namespace
+{
+    constexpr UINT_PTR DISPLAY_LAYOUT_REFRESH_TIMER = 1243;
+    constexpr UINT DISPLAY_LAYOUT_SETTLE_MS = 1200;
+}
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -123,6 +131,7 @@ BEGIN_MESSAGE_MAP(CTrafficMonitorDlg, CDialog)
     ON_MESSAGE(WM_TASKBAR_WND_CLOSED, &CTrafficMonitorDlg::OnTaskbarWndClosed)
     ON_MESSAGE(WM_MONITOR_INFO_UPDATED, &CTrafficMonitorDlg::OnMonitorInfoUpdated)
     ON_MESSAGE(WM_DISPLAYCHANGE, &CTrafficMonitorDlg::OnDisplaychange)
+    ON_MESSAGE(WM_WTSSESSION_CHANGE, &CTrafficMonitorDlg::OnSessionLayoutChange)
     ON_WM_EXITSIZEMOVE()
     ON_COMMAND(ID_PLUGIN_MANAGE, &CTrafficMonitorDlg::OnPluginManage)
     ON_MESSAGE(WM_REOPEN_TASKBAR_WND, &CTrafficMonitorDlg::OnReopenTaksbarWnd)
@@ -1178,6 +1187,8 @@ BOOL CTrafficMonitorDlg::OnInitDialog()
         SetTransparency(0);
 
     SetTimer(TASKBAR_TIMER, 100, NULL);
+    if (theApp.m_win_version.IsWindows11OrLater() && !theApp.m_win_version.IsWine())
+        m_session_notification_registered = !!::WTSRegisterSessionNotification(GetSafeHwnd(), NOTIFY_FOR_THIS_SESSION);
 
     return TRUE;  // 除非将焦点设置到控件，否则返回 TRUE
 }
@@ -1984,6 +1995,9 @@ void CTrafficMonitorDlg::OnTimer(UINT_PTR nIDEvent)
     if (nIDEvent == TASKBAR_TIMER)
     {
         ++m_taskbar_timer_cnt;
+        // RDP may resize the desktop without a usable WM_DISPLAYCHANGE.
+        if (m_taskbar_timer_cnt % 5 == 0 && theApp.m_win_version.IsWindows11OrLater() && !theApp.m_win_version.IsWine())
+            CheckDisplayLayoutForTaskbar();
         if (m_taskbar_timer_cnt % 5 == 0 && theApp.m_cfg_data.m_show_task_bar_wnd && theApp.m_taskbar_data.show_taskbar_wnd_in_secondary_display)
         {
             static int last_taskbar_num = 0;
@@ -2021,6 +2035,24 @@ void CTrafficMonitorDlg::OnTimer(UINT_PTR nIDEvent)
 
             m_tBarDlg->AdjustWindowPos();
             m_tBarDlg->Invalidate(FALSE);
+        }
+    }
+
+    if (nIDEvent == DISPLAY_LAYOUT_REFRESH_TIMER)
+    {
+        KillTimer(DISPLAY_LAYOUT_REFRESH_TIMER);
+        if (theApp.m_cfg_data.m_show_task_bar_wnd && theApp.m_win_version.IsWindows11OrLater() && !theApp.m_win_version.IsWine())
+        {
+            // Rebind to Explorer after the desktop and tray have settled.
+            // Reuse the existing taskbar creation path; do not change settings.
+            CloseTaskBarWnd();
+            OpenTaskBarWnd();
+            if (IsTaskbarWndValid())
+            {
+                m_tBarDlg->ApplySettings();
+                m_tBarDlg->WidthChanged();
+                m_tBarDlg->ApplyWindowTransparentColor();
+            }
         }
     }
 
@@ -2466,6 +2498,9 @@ void CTrafficMonitorDlg::OnShowNotifyIcon()
 
 void CTrafficMonitorDlg::OnDestroy()
 {
+    KillTimer(DISPLAY_LAYOUT_REFRESH_TIMER);
+    if (m_session_notification_registered)
+        ::WTSUnRegisterSessionNotification(GetSafeHwnd());
     CDialog::OnDestroy();
 
     //程序退出时删除通知栏图标
@@ -2903,13 +2938,51 @@ afx_msg LRESULT CTrafficMonitorDlg::OnMonitorInfoUpdated(WPARAM wParam, LPARAM l
 }
 
 
+void CTrafficMonitorDlg::ScheduleTaskbarLayoutRefresh()
+{
+    if (!theApp.m_cfg_data.m_show_task_bar_wnd || !theApp.m_win_version.IsWindows11OrLater() || theApp.m_win_version.IsWine())
+        return;
+    KillTimer(DISPLAY_LAYOUT_REFRESH_TIMER);
+    SetTimer(DISPLAY_LAYOUT_REFRESH_TIMER, DISPLAY_LAYOUT_SETTLE_MS, NULL);
+}
+
+void CTrafficMonitorDlg::CheckDisplayLayoutForTaskbar()
+{
+    const CRect desktop(::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    const HWND tray = ::FindWindow(L"Shell_TrayWnd", NULL);
+    CRect tray_rect(0, 0, 0, 0);
+    if (!tray || !::GetWindowRect(tray, tray_rect) || tray_rect.IsRectEmpty())
+        return; // Explorer is temporarily unavailable. Try again on the next poll.
+    const bool remote = ::GetSystemMetrics(SM_REMOTESESSION) != 0;
+    const int monitor_count = ::GetSystemMetrics(SM_CMONITORS);
+    if (m_layout_snapshot_valid && (desktop != m_layout_desktop || tray != m_layout_tray
+        || tray_rect != m_layout_tray_rect || remote != m_layout_remote || monitor_count != m_layout_monitor_count))
+        ScheduleTaskbarLayoutRefresh();
+    m_layout_snapshot_valid = true;
+    m_layout_desktop = desktop;
+    m_layout_tray = tray;
+    m_layout_tray_rect = tray_rect;
+    m_layout_remote = remote;
+    m_layout_monitor_count = monitor_count;
+}
+
+LRESULT CTrafficMonitorDlg::OnSessionLayoutChange(WPARAM wParam, LPARAM lParam)
+{
+    if (wParam == WTS_REMOTE_CONNECT || wParam == WTS_REMOTE_DISCONNECT
+        || wParam == WTS_CONSOLE_CONNECT || wParam == WTS_CONSOLE_DISCONNECT)
+        ScheduleTaskbarLayoutRefresh();
+    return 0;
+}
+
 LRESULT CTrafficMonitorDlg::OnDisplaychange(WPARAM wParam, LPARAM lParam)
 {
     GetScreenSize();
     CheckWindowPos(true);
-    // Apply the same forced layout refresh as confirming the settings dialog.
     if (IsTaskbarWndValid() && theApp.IsWindows11Taskbar())
         m_tBarDlg->WidthChanged();
+    ScheduleTaskbarLayoutRefresh();
     return 0;
 }
 

@@ -108,6 +108,16 @@ protected:
     unsigned int m_timer_cnt{};     //定时器触发次数（自程序启动以来的秒数）
     unsigned int m_taskbar_timer_cnt{0}; //适用于TaskBarDlg的定时器触发次数（自程序启动以来的秒数）
     unsigned int m_monitor_time_cnt{};
+    bool m_session_notification_registered{};
+    bool m_layout_snapshot_valid{};
+    CRect m_layout_desktop{0, 0, 0, 0};
+    CRect m_layout_tray_rect{0, 0, 0, 0};
+    HWND m_layout_tray{};
+    bool m_layout_remote{};
+    int m_layout_monitor_count{};
+    void ScheduleTaskbarLayoutRefresh();
+    void CheckDisplayLayoutForTaskbar();
+    afx_msg LRESULT OnSessionLayoutChange(WPARAM wParam, LPARAM lParam);
     int m_zero_speed_cnt{}; //如果检测不到网速，该变量就会自加
     int m_insert_to_taskbar_cnt{};  //用来统计尝试嵌入任务栏的次数
     int m_cannot_insert_to_task_bar_warning{ true };   //指示是否会在无法嵌入任务栏时弹出提示框
