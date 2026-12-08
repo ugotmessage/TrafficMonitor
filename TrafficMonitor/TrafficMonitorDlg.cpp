@@ -2907,6 +2907,9 @@ LRESULT CTrafficMonitorDlg::OnDisplaychange(WPARAM wParam, LPARAM lParam)
 {
     GetScreenSize();
     CheckWindowPos(true);
+    // Apply the same forced layout refresh as confirming the settings dialog.
+    if (IsTaskbarWndValid() && theApp.IsWindows11Taskbar())
+        m_tBarDlg->WidthChanged();
     return 0;
 }
 
