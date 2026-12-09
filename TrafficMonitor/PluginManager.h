@@ -36,6 +36,15 @@ public:
     CPluginManager();
     ~CPluginManager();
     void LoadPlugins();
+    void RefreshDiskCapacity();
+    void RefreshVram();
+    std::wstring VramTooltip() const;
+    bool IsBuiltinMonitorItem(IPluginItem* item) const;
+    std::wstring DiskCapacityTooltip() const;
+    bool IsDiskCapacityItem(IPluginItem* item) const;
+    bool IsDiskCapacityLow(IPluginItem* item) const;
+    int DiskCapacityUsage(IPluginItem* item) const;
+    const std::wstring& DiskCapacityDriveOrder() const { return m_disk_capacity_drive_order; }
 
     const std::vector<IPluginItem*>& GetPluginItems() const;
     const std::vector<PluginInfo>& GetPlugins() const;
@@ -62,6 +71,13 @@ private:
     static void ReplaceMfcDrawTextFunction() noexcept;
 
 private:
+    void LoadDiskCapacityItems();
+    void LoadVramItems();
+    DWORD m_vram_last_sample{};
+    bool m_vram_sampled{};
+    std::wstring m_disk_capacity_drive_order;
+    DWORD m_disk_capacity_last_sample{};
+    bool m_disk_capacity_sampled{};
     std::vector<IPluginItem*> m_plugins;
     std::vector<PluginInfo> m_modules;
     std::set<CommonDisplayItem> m_all_display_items_with_plugins;   //包含插件在内的所有任务栏显示项目

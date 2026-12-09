@@ -1,0 +1,76 @@
+name: RDP positioning test build
+on:
+  push:
+    branches: [fix/win11-taskbar-display-change]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: full
+            solution: TrafficMonitor.sln
+            configuration: Release
+          - flavor: lite
+            solution: TrafficMonitor_Lite.sln
+            configuration: Release (lite)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Compile x64
+        shell: pwsh
+        run: |
+          msbuild '${{ matrix.solution }}' '/p:Configuration=${{ matrix.configuration }}' /p:Platform=x64 /p:PlatformToolset=v143 /m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package
+        shell: pwsh
+        run: |
+          $source = 'Bin/x64/${{ matrix.configuration }}'
+          if (!(Test-Path "$source/TrafficMonitor.exe")) { throw "Missing executable" }
+          New-Item -ItemType Directory -Path staging | Out-Null
+          Copy-Item "$source/TrafficMonitor.exe" staging/
+          Get-ChildItem "$source" -Filter *.dll | Copy-Item -Destination staging/
+          Copy-Item LICENSE staging/
+          $zip = 'TrafficMonitor-x64-${{ matrix.flavor }}-rdp-test.zip'
+          Compress-Archive -Path staging/* -DestinationPath $zip
+          Get-FileHash $zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $zip" } | Set-Content "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-x64-${{ matrix.flavor }}-rdp-test
+          path: |
+            TrafficMonitor-x64-${{ matrix.flavor }}-rdp-test.zip
+            TrafficMonitor-x64-${{ matrix.flavor }}-rdp-test.zip.sha256
+  release:
+    needs: build
+    if: ${{ always() && !cancelled() && github.repository == 'ugotmessage/TrafficMonitor' && github.ref == 'refs/heads/fix/win11-taskbar-display-change' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: TrafficMonitor-x64-*-rdp-test
+          merge-multiple: true
+          path: packages
+      - name: Publish isolated prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(packages/*.zip packages/*.sha256)
+          if (( ${#files[@]} == 0 )); then
+            echo 'No successful builds'; exit 1
+          fi
+          tag="rdp-test-${GITHUB_SHA:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Windows 11 RDP / resolution positioning test" --notes "Experimental x64 build for PR #1. Includes the taskbar positioning fix. Windows interactive testing is pending. Only successfully compiled variants are attached."
+          fi

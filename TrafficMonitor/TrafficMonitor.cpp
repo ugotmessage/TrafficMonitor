@@ -412,6 +412,7 @@ void CTrafficMonitorApp::SaveConfig()
     ini.WriteInt(L"task_bar", L"light_default_style", m_taskbar_data.light_default_style);
     ini.WriteBool(L"task_bar", L"auto_set_background_color", m_taskbar_data.auto_set_background_color);
 
+    ini.WriteString(L"disk_capacity", L"drive_order", m_plugins.DiskCapacityDriveOrder());
     ini.WriteString(L"task_bar", L"item_order", m_taskbar_data.item_order.ToString());
     ini.WriteString(L"task_bar", L"plugin_display_item", m_taskbar_data.plugin_display_item.ToString());
     ini.WriteBool(L"task_bar", L"auto_save_taskbar_color_settings_to_preset", m_taskbar_data.auto_save_taskbar_color_settings_to_preset);
@@ -1212,7 +1213,7 @@ bool CTrafficMonitorApp::IsForceShowNotifyIcon()
 
 std::wstring CTrafficMonitorApp::GetPlauginTooltipInfo() const
 {
-    std::wstring tip_info;
+    std::wstring tip_info = m_plugins.DiskCapacityTooltip() + m_plugins.VramTooltip();
     for (const auto& item : m_plugins.GetPlugins())
     {
         if (item.plugin != nullptr && item.plugin->GetAPIVersion() >= 2)

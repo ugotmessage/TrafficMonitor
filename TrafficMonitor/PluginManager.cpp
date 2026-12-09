@@ -10,6 +10,265 @@
 #include "PluginManager.h"
 #include "Common.h"
 #include "TrafficMonitor.h"
+#include "IniHelper.h"
+#include <dxgi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <array>
+#include <mutex>
+
+namespace
+{
+    // Native display items reuse the existing extensible item UI and stable IDs.
+    // They are linked into TrafficMonitor.exe; no plugin DLL is loaded.
+    struct DiskSpace
+    {
+        unsigned long long total{};
+        unsigned long long free{};
+        bool valid{};
+    };
+
+    std::array<DiskSpace, 26> g_disk_space{};
+    std::mutex g_disk_space_mutex;
+    int g_disk_warning_percent = 10;
+    bool g_include_network_drives = false;
+
+    DiskSpace ReadDiskSpace(int index)
+    {
+        std::lock_guard<std::mutex> lock(g_disk_space_mutex);
+        return g_disk_space[index];
+    }
+
+    double UsedPercent(const DiskSpace& disk)
+    {
+        return disk.valid && disk.total != 0
+            ? 100.0 * static_cast<double>(disk.total - disk.free) / static_cast<double>(disk.total) : -1.0;
+    }
+
+    std::wstring CapacityText(unsigned long long bytes)
+    {
+        return CCommon::DataSizeToString(bytes, true).GetString();
+    }
+
+    const wchar_t* CapacityNames[] = { IDS_DISK_FREE_SPACE, IDS_DISK_USED_SPACE, IDS_DISK_CAPACITY_USAGE };
+    const wchar_t* CapacityLabels[] = { IDS_DISK_FREE_SHORT, IDS_DISK_USED_SHORT, IDS_DISK_CAPACITY_SHORT };
+    const wchar_t* CapacityIds[] = { L"free", L"used", L"percent" };
+
+    class DiskCapacityItem final : public IPluginItem
+    {
+    public:
+        DiskCapacityItem(wchar_t drive, int mode) : m_drive(drive), m_mode(mode)
+        {
+            m_id = L"builtin_disk_capacity_" + std::wstring(1, drive) + L"_" + CapacityIds[mode];
+            const std::wstring prefix = std::wstring(1, drive) + L": ";
+            m_name = prefix + CCommon::LoadText(CapacityNames[mode]).GetString();
+            m_label = prefix + CCommon::LoadText(CapacityLabels[mode]).GetString() + L" ";
+        }
+        const wchar_t* GetItemName() const override { return m_name.c_str(); }
+        const wchar_t* GetItemId() const override { return m_id.c_str(); }
+        const wchar_t* GetItemLableText() const override { return m_label.c_str(); }
+        const wchar_t* GetItemValueText() const override
+        {
+            // The sampler runs on the monitor thread; formatting is local to
+            // the calling thread and does not expose a mutable shared string.
+            thread_local std::wstring value;
+            const DiskSpace disk = ReadDiskSpace(m_drive - L'A');
+            if (!disk.valid)
+                value = L"--";
+            else if (m_mode == 0)
+                value = CapacityText(disk.free);
+            else if (m_mode == 1)
+                value = CapacityText(disk.total - disk.free);
+            else
+                value = std::to_wstring(static_cast<int>(UsedPercent(disk) + 0.5)) + L"%";
+            return value.c_str();
+        }
+        const wchar_t* GetItemValueSampleText() const override
+        {
+            return m_mode == 2 ? L"100%" : L"8888.88 GB";
+        }
+        int Usage() const
+        {
+            const DiskSpace disk = ReadDiskSpace(m_drive - L'A');
+            return m_mode == 2 && disk.valid ? static_cast<int>(UsedPercent(disk) + 0.5) : -1;
+        }
+        bool Low() const
+        {
+            const DiskSpace disk = ReadDiskSpace(m_drive - L'A');
+            return g_disk_warning_percent > 0 && disk.valid
+                && (100.0 - UsedPercent(disk)) < g_disk_warning_percent;
+        }
+
+    private:
+        wchar_t m_drive;
+        int m_mode;
+        std::wstring m_id, m_name, m_label;
+    };
+
+    struct VramSnapshot
+    {
+        std::wstring adapter;
+        unsigned long long total{};
+        unsigned long long used{};
+        bool valid{};
+    };
+
+    std::mutex g_vram_mutex;
+    VramSnapshot g_vram;
+
+    VramSnapshot ReadVram()
+    {
+        std::lock_guard<std::mutex> lock(g_vram_mutex);
+        return g_vram;
+    }
+
+    // Use DXGI only for the hardware capacity and adapter identity.
+    // QueryVideoMemoryInfo reports process usage, not the system-wide usage.
+    bool FindVramAdapter(DXGI_ADAPTER_DESC1& best)
+    {
+        HMODULE module = ::LoadLibraryW(L"dxgi.dll");
+        if (!module)
+            return false;
+        using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+        const auto create = reinterpret_cast<CreateFactory>(::GetProcAddress(module, "CreateDXGIFactory1"));
+        IDXGIFactory1* factory = nullptr;
+        if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+        {
+            for (UINT index = 0; ; ++index)
+            {
+                IDXGIAdapter1* adapter = nullptr;
+                if (FAILED(factory->EnumAdapters1(index, &adapter)))
+                    break;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adapter->GetDesc1(&desc))
+                    && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+                    && desc.DedicatedVideoMemory > best.DedicatedVideoMemory)
+                    best = desc;
+                adapter->Release();
+            }
+            factory->Release();
+        }
+        ::FreeLibrary(module);
+        return best.DedicatedVideoMemory > 0;
+    }
+
+    class VramCounter
+    {
+    public:
+        ~VramCounter() { if (m_query) ::PdhCloseQuery(m_query); }
+        bool Read(const LUID& luid, unsigned long long& used)
+        {
+            if (!m_query)
+            {
+                if (::PdhOpenQueryW(nullptr, 0, &m_query) != ERROR_SUCCESS)
+                    return false;
+                if (::PdhAddEnglishCounterW(m_query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &m_counter) != ERROR_SUCCESS)
+                {
+                    ::PdhCloseQuery(m_query);
+                    m_query = nullptr;
+                    return false;
+                }
+            }
+            if (::PdhCollectQueryData(m_query) != ERROR_SUCCESS)
+                return false;
+            DWORD bytes = 0, count = 0;
+            constexpr DWORD format = PDH_FMT_LARGE | PDH_FMT_NOCAP100 | PDH_FMT_NOSCALE;
+            if (::PdhGetFormattedCounterArrayW(m_counter, format, &bytes, &count, nullptr) != PDH_MORE_DATA || bytes == 0)
+                return false;
+            // Allocate aligned storage for the PDH item array and trailing strings.
+            std::vector<unsigned long long> buffer((bytes + sizeof(unsigned long long) - 1) / sizeof(unsigned long long));
+            auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+            if (::PdhGetFormattedCounterArrayW(m_counter, format, &bytes, &count, items) != ERROR_SUCCESS)
+                return false;
+            CString instance;
+            instance.Format(L"luid_0x%08lx_0x%08lx_phys_0",
+                static_cast<unsigned long>(luid.HighPart), static_cast<unsigned long>(luid.LowPart));
+            for (DWORD i = 0; i < count; ++i)
+            {
+                const auto& value = items[i].FmtValue;
+                if (items[i].szName && _wcsicmp(items[i].szName, instance.GetString()) == 0
+                    && (value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA)
+                    && value.largeValue >= 0)
+                {
+                    used = static_cast<unsigned long long>(value.largeValue);
+                    return true;
+                }
+            }
+            return false;
+        }
+    private:
+        PDH_HQUERY m_query{};
+        PDH_HCOUNTER m_counter{};
+    };
+
+    int VramPercent(const VramSnapshot& vram)
+    {
+        if (!vram.valid || !vram.total)
+            return -1;
+        // Keep percentage within the physical capacity while retaining the
+        // actual byte count (WDDM allocations can exceed physical capacity).
+        const double percent = 100.0 * static_cast<double>(vram.used) / static_cast<double>(vram.total);
+        return static_cast<int>((std::min)(100.0, percent) + 0.5);
+    }
+
+    std::wstring VramGB(unsigned long long bytes)
+    {
+        CString text;
+        text.Format(L"%.2f GB", static_cast<double>(bytes) / 1073741824.0);
+        return text.GetString();
+    }
+
+    class VramItem final : public IPluginItem
+    {
+    public:
+        explicit VramItem(int mode) : m_mode(mode)
+        {
+            const wchar_t* names[] = { IDS_VRAM_USAGE, IDS_VRAM_USED, IDS_VRAM_FREE };
+            const wchar_t* labels[] = { L"VRAM: ", IDS_VRAM_USED_SHORT, IDS_VRAM_FREE_SHORT };
+            const wchar_t* ids[] = { L"builtin_vram_percent", L"builtin_vram_used", L"builtin_vram_free" };
+            m_name = CCommon::LoadText(names[mode]).GetString();
+            m_label = mode == 0 ? labels[0] : std::wstring(CCommon::LoadText(labels[mode]).GetString()) + L": ";
+            m_id = ids[mode];
+        }
+        const wchar_t* GetItemName() const override { return m_name.c_str(); }
+        const wchar_t* GetItemId() const override { return m_id.c_str(); }
+        const wchar_t* GetItemLableText() const override { return m_label.c_str(); }
+        const wchar_t* GetItemValueText() const override
+        {
+            thread_local std::wstring text;
+            const auto vram = ReadVram();
+            if (!vram.valid)
+                text = L"--";
+            else if (m_mode == 0)
+                text = std::to_wstring(VramPercent(vram)) + L"%";
+            else if (m_mode == 1)
+                text = VramGB(vram.used) + L" / " + VramGB(vram.total);
+            else
+                text = VramGB(vram.used < vram.total ? vram.total - vram.used : 0);
+            return text.c_str();
+        }
+        const wchar_t* GetItemValueSampleText() const override
+        {
+            return m_mode == 0 ? L"100%" : m_mode == 1 ? L"888.88 GB / 888.88 GB" : L"888.88 GB";
+        }
+        int Usage() const { return m_mode == 0 ? VramPercent(ReadVram()) : -1; }
+    private:
+        int m_mode;
+        std::wstring m_name, m_label, m_id;
+    };
+
+    std::vector<VramItem> g_vram_items;
+
+    // Reserve once, then keep addresses valid for the lifetime of the app.
+    std::vector<DiskCapacityItem> g_capacity_items;
+
+    bool IsSupportedDrive(wchar_t letter)
+    {
+        const wchar_t root[] = {letter, L':', L'\\', L'\0'};
+        const UINT type = ::GetDriveTypeW(root);
+        return type == DRIVE_FIXED || (g_include_network_drives && type == DRIVE_REMOTE);
+    }
+}
 
 #define PLUGIN_UNSUPPORT_VERSION 0      //不被支持的插件版本
 
@@ -121,6 +380,8 @@ void CPluginManager::LoadPlugins()
             index++;
         }
     }
+    LoadDiskCapacityItems();
+    LoadVramItems();
     // hook MFC导入的User32.dll下的DrawText系列函数
     ReplaceMfcDrawTextFunction();
 
@@ -133,6 +394,148 @@ void CPluginManager::LoadPlugins()
     {
         m_all_display_items_with_plugins.insert(display_item);
     }
+}
+
+void CPluginManager::LoadDiskCapacityItems()
+{
+    CIniHelper ini(theApp.m_config_path);
+    g_disk_warning_percent = ini.GetInt(L"disk_capacity", L"warning_free_percent", 10);
+    if (g_disk_warning_percent < 0 || g_disk_warning_percent > 100)
+        g_disk_warning_percent = 10;
+    g_include_network_drives = ini.GetBool(L"disk_capacity", L"include_network_drives", false);
+
+    // Preserve the registered letter order across restarts so existing item
+    // order and color indices do not shift when a new volume is discovered.
+    const auto saved = ini.GetString(L"disk_capacity", L"drive_order", L"");
+    for (wchar_t letter : saved)
+        if (letter >= L'A' && letter <= L'Z' && m_disk_capacity_drive_order.find(letter) == std::wstring::npos)
+            m_disk_capacity_drive_order += letter;
+    const DWORD drives = ::GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter)
+        if ((drives & (1u << (letter - L'A'))) && IsSupportedDrive(letter)
+            && m_disk_capacity_drive_order.find(letter) == std::wstring::npos)
+            m_disk_capacity_drive_order += letter;
+
+    g_capacity_items.reserve(26 * 3);
+    for (wchar_t letter : m_disk_capacity_drive_order)
+        for (int mode = 0; mode < 3; ++mode)
+            g_capacity_items.emplace_back(letter, mode);
+    // Append after existing external items to retain their old indices.
+    for (auto& item : g_capacity_items)
+        m_plugins.push_back(&item);
+}
+
+void CPluginManager::RefreshDiskCapacity()
+{
+    const DWORD now = ::GetTickCount();
+    if (m_disk_capacity_sampled && now - m_disk_capacity_last_sample < 5000)
+        return;
+    m_disk_capacity_sampled = true;
+    m_disk_capacity_last_sample = now;
+
+    std::array<DiskSpace, 26> next{};
+    const DWORD drives = ::GetLogicalDrives();
+    for (wchar_t letter : m_disk_capacity_drive_order)
+    {
+        if (!(drives & (1u << (letter - L'A'))) || !IsSupportedDrive(letter))
+            continue;
+        const wchar_t root[] = {letter, L':', L'\\', L'\0'};
+        ULARGE_INTEGER available{}, total{};
+        if (::GetDiskFreeSpaceExW(root, &available, &total, nullptr) && total.QuadPart > 0)
+        {
+            auto& disk = next[letter - L'A'];
+            disk.total = total.QuadPart;
+            disk.free = available.QuadPart > disk.total ? disk.total : available.QuadPart;
+            disk.valid = true;
+        }
+    }
+    // Never hold the lock during Windows disk I/O.
+    std::lock_guard<std::mutex> lock(g_disk_space_mutex);
+    g_disk_space = next;
+}
+
+std::wstring CPluginManager::DiskCapacityTooltip() const
+{
+    std::wstring result;
+    for (wchar_t letter : m_disk_capacity_drive_order)
+    {
+        const auto disk = ReadDiskSpace(letter - L'A');
+        if (!disk.valid)
+            continue;
+        result += L"\r\n" + std::wstring(1, letter) + L": ";
+        result += CCommon::LoadText(IDS_DISK_FREE_SHORT).GetString();
+        result += L" " + CapacityText(disk.free) + L" / " + CapacityText(disk.total);
+        result += L" (" + std::wstring(CCommon::LoadText(IDS_DISK_USED_SHORT).GetString()) + L" "
+            + CapacityText(disk.total - disk.free) + L", "
+            + std::to_wstring(static_cast<int>(UsedPercent(disk) + 0.5)) + L"%)";
+    }
+    return result;
+}
+
+void CPluginManager::LoadVramItems()
+{
+    // Always register stable IDs; RDP or a missing driver may temporarily
+    // hide the adapter. Unavailable data is rendered as "--".
+    g_vram_items.reserve(3);
+    for (int mode = 0; mode < 3; ++mode)
+        g_vram_items.emplace_back(mode);
+    for (auto& item : g_vram_items)
+        m_plugins.push_back(&item);
+}
+
+void CPluginManager::RefreshVram()
+{
+    const DWORD now = ::GetTickCount();
+    if (m_vram_sampled && now - m_vram_last_sample < 1000)
+        return;
+    m_vram_sampled = true;
+    m_vram_last_sample = now;
+
+    VramSnapshot next;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FindVramAdapter(desc))
+    {
+        next.adapter = desc.Description;
+        next.total = desc.DedicatedVideoMemory;
+        static VramCounter counter;
+        next.valid = counter.Read(desc.AdapterLuid, next.used);
+    }
+    std::lock_guard<std::mutex> lock(g_vram_mutex);
+    g_vram = std::move(next);
+}
+
+std::wstring CPluginManager::VramTooltip() const
+{
+    const auto vram = ReadVram();
+    if (!vram.valid)
+        return L"";
+    return L"\r\nVRAM (" + vram.adapter + L"): " + VramGB(vram.used) + L" / "
+        + VramGB(vram.total) + L" (" + std::to_wstring(VramPercent(vram)) + L"%)";
+}
+
+bool CPluginManager::IsDiskCapacityItem(IPluginItem* item) const
+{
+    return dynamic_cast<DiskCapacityItem*>(item) != nullptr;
+}
+
+bool CPluginManager::IsBuiltinMonitorItem(IPluginItem* item) const
+{
+    return IsDiskCapacityItem(item) || dynamic_cast<VramItem*>(item) != nullptr;
+}
+
+bool CPluginManager::IsDiskCapacityLow(IPluginItem* item) const
+{
+    const auto* disk = dynamic_cast<DiskCapacityItem*>(item);
+    return disk != nullptr && disk->Low();
+}
+
+int CPluginManager::DiskCapacityUsage(IPluginItem* item) const
+{
+    const auto* disk = dynamic_cast<DiskCapacityItem*>(item);
+    if (disk != nullptr)
+        return disk->Usage();
+    const auto* vram = dynamic_cast<VramItem*>(item);
+    return vram != nullptr ? vram->Usage() : -1;
 }
 
 const std::vector<IPluginItem*>& CPluginManager::GetPluginItems() const
@@ -176,7 +579,8 @@ ITMPlugin* CPluginManager::GetPluginByItem(IPluginItem* pItem)
 {
     if (pItem == nullptr)
         return nullptr;
-    return m_plguin_item_map[pItem];
+    const auto found = m_plguin_item_map.find(pItem);
+    return found != m_plguin_item_map.end() ? found->second : nullptr;
 }
 
 int CPluginManager::GetPluginIndex(ITMPlugin* plugin) const
