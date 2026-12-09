@@ -1564,6 +1564,7 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
 #endif
 
     theApp.m_plugins.RefreshDiskCapacity();
+    theApp.m_plugins.RefreshVram();
 
     //通知插件获取数据，以及向插件传递监控数据
     for (const auto& plugin_info : theApp.m_plugins.GetPlugins())
@@ -2073,7 +2074,7 @@ void CTrafficMonitorDlg::OnRButtonUp(UINT nFlags, CPoint point)
     // TODO: 在此添加消息处理程序代码和/或调用默认值
     CheckClickedItem(point);
     bool is_plugin_item_clicked = (m_clicked_item.IsPlugin() && m_clicked_item.PluginItem() != nullptr
-        && !theApp.m_plugins.IsDiskCapacityItem(m_clicked_item.PluginItem()));
+        && !theApp.m_plugins.IsBuiltinMonitorItem(m_clicked_item.PluginItem()));
     ITMPlugin* plugin{};
     if (is_plugin_item_clicked)
     {

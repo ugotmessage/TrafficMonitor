@@ -1213,7 +1213,7 @@ bool CTrafficMonitorApp::IsForceShowNotifyIcon()
 
 std::wstring CTrafficMonitorApp::GetPlauginTooltipInfo() const
 {
-    std::wstring tip_info = m_plugins.DiskCapacityTooltip();
+    std::wstring tip_info = m_plugins.DiskCapacityTooltip() + m_plugins.VramTooltip();
     for (const auto& item : m_plugins.GetPlugins())
     {
         if (item.plugin != nullptr && item.plugin->GetAPIVersion() >= 2)

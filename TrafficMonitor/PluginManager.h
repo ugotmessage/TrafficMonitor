@@ -37,6 +37,9 @@ public:
     ~CPluginManager();
     void LoadPlugins();
     void RefreshDiskCapacity();
+    void RefreshVram();
+    std::wstring VramTooltip() const;
+    bool IsBuiltinMonitorItem(IPluginItem* item) const;
     std::wstring DiskCapacityTooltip() const;
     bool IsDiskCapacityItem(IPluginItem* item) const;
     bool IsDiskCapacityLow(IPluginItem* item) const;
@@ -69,6 +72,9 @@ private:
 
 private:
     void LoadDiskCapacityItems();
+    void LoadVramItems();
+    DWORD m_vram_last_sample{};
+    bool m_vram_sampled{};
     std::wstring m_disk_capacity_drive_order;
     DWORD m_disk_capacity_last_sample{};
     bool m_disk_capacity_sampled{};

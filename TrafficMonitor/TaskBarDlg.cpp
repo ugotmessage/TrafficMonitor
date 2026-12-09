@@ -1092,7 +1092,7 @@ void CTaskBarDlg::OnRButtonUp(UINT nFlags, CPoint point)
     m_tool_tips.Pop();
     ITMPlugin* plugin{};
     bool is_plugin_item_clicked = (CheckClickedItem(point) && m_clicked_item.IsPlugin() && m_clicked_item.PluginItem() != nullptr
-        && !theApp.m_plugins.IsDiskCapacityItem(m_clicked_item.PluginItem()));
+        && !theApp.m_plugins.IsBuiltinMonitorItem(m_clicked_item.PluginItem()));
     if (is_plugin_item_clicked)
     {
         plugin = theApp.m_plugins.GetPluginByItem(m_clicked_item.PluginItem());
