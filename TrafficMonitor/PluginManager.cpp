@@ -10,6 +10,107 @@
 #include "PluginManager.h"
 #include "Common.h"
 #include "TrafficMonitor.h"
+#include <array>
+#include <mutex>
+
+namespace
+{
+    // Native display items reuse the existing extensible item UI and stable IDs.
+    // They are linked into TrafficMonitor.exe; no plugin DLL is loaded.
+    struct DiskSpace
+    {
+        unsigned long long total{};
+        unsigned long long free{};
+        bool valid{};
+    };
+
+    std::array<DiskSpace, 26> g_disk_space{};
+    std::mutex g_disk_space_mutex;
+    int g_disk_warning_percent = 10;
+    bool g_include_network_drives = false;
+
+    DiskSpace ReadDiskSpace(int index)
+    {
+        std::lock_guard<std::mutex> lock(g_disk_space_mutex);
+        return g_disk_space[index];
+    }
+
+    double UsedPercent(const DiskSpace& disk)
+    {
+        return disk.valid && disk.total != 0
+            ? 100.0 * static_cast<double>(disk.total - disk.free) / static_cast<double>(disk.total) : -1.0;
+    }
+
+    std::wstring CapacityText(unsigned long long bytes)
+    {
+        return CCommon::DataSizeToString(bytes, true).GetString();
+    }
+
+    const wchar_t* CapacityNames[] = { IDS_DISK_FREE_SPACE, IDS_DISK_USED_SPACE, IDS_DISK_CAPACITY_USAGE };
+    const wchar_t* CapacityLabels[] = { IDS_DISK_FREE_SHORT, IDS_DISK_USED_SHORT, IDS_DISK_CAPACITY_SHORT };
+    const wchar_t* CapacityIds[] = { L"free", L"used", L"percent" };
+
+    class DiskCapacityItem final : public IPluginItem
+    {
+    public:
+        DiskCapacityItem(wchar_t drive, int mode) : m_drive(drive), m_mode(mode)
+        {
+            m_id = L"builtin_disk_capacity_" + std::wstring(1, drive) + L"_" + CapacityIds[mode];
+            const std::wstring prefix = std::wstring(1, drive) + L": ";
+            m_name = prefix + CCommon::LoadText(CapacityNames[mode]).GetString();
+            m_label = prefix + CCommon::LoadText(CapacityLabels[mode]).GetString() + L" ";
+        }
+        const wchar_t* GetItemName() const override { return m_name.c_str(); }
+        const wchar_t* GetItemId() const override { return m_id.c_str(); }
+        const wchar_t* GetItemLableText() const override { return m_label.c_str(); }
+        const wchar_t* GetItemValueText() const override
+        {
+            // The sampler runs on the monitor thread; formatting is local to
+            // the calling thread and does not expose a mutable shared string.
+            thread_local std::wstring value;
+            const DiskSpace disk = ReadDiskSpace(m_drive - L'A');
+            if (!disk.valid)
+                value = L"--";
+            else if (m_mode == 0)
+                value = CapacityText(disk.free);
+            else if (m_mode == 1)
+                value = CapacityText(disk.total - disk.free);
+            else
+                value = std::to_wstring(static_cast<int>(UsedPercent(disk) + 0.5)) + L"%";
+            return value.c_str();
+        }
+        const wchar_t* GetItemValueSampleText() const override
+        {
+            return m_mode == 2 ? L"100%" : L"8888.88 GB";
+        }
+        int Usage() const
+        {
+            const DiskSpace disk = ReadDiskSpace(m_drive - L'A');
+            return m_mode == 2 && disk.valid ? static_cast<int>(UsedPercent(disk) + 0.5) : -1;
+        }
+        bool Low() const
+        {
+            const DiskSpace disk = ReadDiskSpace(m_drive - L'A');
+            return g_disk_warning_percent > 0 && disk.valid
+                && (100.0 - UsedPercent(disk)) < g_disk_warning_percent;
+        }
+
+    private:
+        wchar_t m_drive;
+        int m_mode;
+        std::wstring m_id, m_name, m_label;
+    };
+
+    // Reserve once, then keep addresses valid for the lifetime of the app.
+    std::vector<DiskCapacityItem> g_capacity_items;
+
+    bool IsSupportedDrive(wchar_t letter)
+    {
+        const wchar_t root[] = {letter, L':', L'\\', L'\0'};
+        const UINT type = ::GetDriveTypeW(root);
+        return type == DRIVE_FIXED || (g_include_network_drives && type == DRIVE_REMOTE);
+    }
+}
 
 #define PLUGIN_UNSUPPORT_VERSION 0      //不被支持的插件版本
 
@@ -121,6 +222,7 @@ void CPluginManager::LoadPlugins()
             index++;
         }
     }
+    LoadDiskCapacityItems();
     // hook MFC导入的User32.dll下的DrawText系列函数
     ReplaceMfcDrawTextFunction();
 
@@ -133,6 +235,99 @@ void CPluginManager::LoadPlugins()
     {
         m_all_display_items_with_plugins.insert(display_item);
     }
+}
+
+void CPluginManager::LoadDiskCapacityItems()
+{
+    CIniHelper ini(theApp.m_config_path);
+    g_disk_warning_percent = ini.GetInt(L"disk_capacity", L"warning_free_percent", 10);
+    if (g_disk_warning_percent < 0 || g_disk_warning_percent > 100)
+        g_disk_warning_percent = 10;
+    g_include_network_drives = ini.GetBool(L"disk_capacity", L"include_network_drives", false);
+
+    // Preserve the registered letter order across restarts so existing item
+    // order and color indices do not shift when a new volume is discovered.
+    const auto saved = ini.GetString(L"disk_capacity", L"drive_order", L"");
+    for (wchar_t letter : saved)
+        if (letter >= L'A' && letter <= L'Z' && m_disk_capacity_drive_order.find(letter) == std::wstring::npos)
+            m_disk_capacity_drive_order += letter;
+    const DWORD drives = ::GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter)
+        if ((drives & (1u << (letter - L'A'))) && IsSupportedDrive(letter)
+            && m_disk_capacity_drive_order.find(letter) == std::wstring::npos)
+            m_disk_capacity_drive_order += letter;
+
+    g_capacity_items.reserve(26 * 3);
+    for (wchar_t letter : m_disk_capacity_drive_order)
+        for (int mode = 0; mode < 3; ++mode)
+            g_capacity_items.emplace_back(letter, mode);
+    // Append after existing external items to retain their old indices.
+    for (auto& item : g_capacity_items)
+        m_plugins.push_back(&item);
+}
+
+void CPluginManager::RefreshDiskCapacity()
+{
+    const DWORD now = ::GetTickCount();
+    if (m_disk_capacity_sampled && now - m_disk_capacity_last_sample < 5000)
+        return;
+    m_disk_capacity_sampled = true;
+    m_disk_capacity_last_sample = now;
+
+    std::array<DiskSpace, 26> next{};
+    const DWORD drives = ::GetLogicalDrives();
+    for (wchar_t letter : m_disk_capacity_drive_order)
+    {
+        if (!(drives & (1u << (letter - L'A'))) || !IsSupportedDrive(letter))
+            continue;
+        const wchar_t root[] = {letter, L':', L'\\', L'\0'};
+        ULARGE_INTEGER available{}, total{};
+        if (::GetDiskFreeSpaceExW(root, &available, &total, nullptr) && total.QuadPart > 0)
+        {
+            auto& disk = next[letter - L'A'];
+            disk.total = total.QuadPart;
+            disk.free = available.QuadPart > disk.total ? disk.total : available.QuadPart;
+            disk.valid = true;
+        }
+    }
+    // Never hold the lock during Windows disk I/O.
+    std::lock_guard<std::mutex> lock(g_disk_space_mutex);
+    g_disk_space = next;
+}
+
+std::wstring CPluginManager::DiskCapacityTooltip() const
+{
+    std::wstring result;
+    for (wchar_t letter : m_disk_capacity_drive_order)
+    {
+        const auto disk = ReadDiskSpace(letter - L'A');
+        if (!disk.valid)
+            continue;
+        result += L"\r\n" + std::wstring(1, letter) + L": ";
+        result += CCommon::LoadText(IDS_DISK_FREE_SHORT).GetString();
+        result += L" " + CapacityText(disk.free) + L" / " + CapacityText(disk.total);
+        result += L" (" + std::wstring(CCommon::LoadText(IDS_DISK_USED_SHORT).GetString()) + L" "
+            + CapacityText(disk.total - disk.free) + L", "
+            + std::to_wstring(static_cast<int>(UsedPercent(disk) + 0.5)) + L"%)";
+    }
+    return result;
+}
+
+bool CPluginManager::IsDiskCapacityItem(IPluginItem* item) const
+{
+    return dynamic_cast<DiskCapacityItem*>(item) != nullptr;
+}
+
+bool CPluginManager::IsDiskCapacityLow(IPluginItem* item) const
+{
+    const auto* disk = dynamic_cast<DiskCapacityItem*>(item);
+    return disk != nullptr && disk->Low();
+}
+
+int CPluginManager::DiskCapacityUsage(IPluginItem* item) const
+{
+    const auto* disk = dynamic_cast<DiskCapacityItem*>(item);
+    return disk != nullptr ? disk->Usage() : -1;
 }
 
 const std::vector<IPluginItem*>& CPluginManager::GetPluginItems() const
@@ -176,7 +371,8 @@ ITMPlugin* CPluginManager::GetPluginByItem(IPluginItem* pItem)
 {
     if (pItem == nullptr)
         return nullptr;
-    return m_plguin_item_map[pItem];
+    const auto found = m_plguin_item_map.find(pItem);
+    return found != m_plguin_item_map.end() ? found->second : nullptr;
 }
 
 int CPluginManager::GetPluginIndex(ITMPlugin* plugin) const

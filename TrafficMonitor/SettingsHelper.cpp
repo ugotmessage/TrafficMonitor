@@ -122,6 +122,9 @@ void CSettingsHelper::LoadDisplayStr(const wchar_t* AppName, DispStrings& disp_s
     {
         std::wstring str{ CommonDisplayItem(display_item).DefaultString(is_main_window)};
         bool exist = GetString(AppName, CommonDisplayItem(display_item).GetItemIniKeyName(), str);
+        // Migrate only the old default activity label; keep custom labels.
+        if (display_item == TDI_HDD_USAGE && str == CCommon::LoadText(IDS_HDD_DISP, _T(": ")).GetString())
+            str = CommonDisplayItem(display_item).DefaultString(is_main_window);
         //主窗口只读取配置文件中存在的项，任务栏窗口读取所有项
         if (!is_main_window || exist)
             disp_str.Get(display_item) = str;

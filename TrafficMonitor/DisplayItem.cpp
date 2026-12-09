@@ -142,7 +142,7 @@ std::wstring CommonDisplayItem::DefaultString(bool is_main_window) const
             default_text = CCommon::LoadText(IDS_MAINBOARD_DISP, _T(": "));
             break;
         case TDI_HDD_USAGE:
-            default_text = CCommon::LoadText(IDS_HDD_DISP, _T(": "));
+            default_text = CCommon::LoadText(IDS_HDD_ACTIVITY_DISP, _T(": "));
             break;
         default:
             ASSERT(false);

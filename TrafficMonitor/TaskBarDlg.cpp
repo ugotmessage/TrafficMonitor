@@ -319,6 +319,9 @@ void CTaskBarDlg::DrawPluginItem(IDrawCommon& drawer, IPluginItem* item, CRect r
 
     //绘制资源占用图
     ITMPlugin* plugin = theApp.m_plugins.GetPluginByItem(item);
+    const int disk_usage = theApp.m_plugins.DiskCapacityUsage(item);
+    if (theApp.m_taskbar_data.show_status_bar && disk_usage >= 0)
+        TryDrawStatusBar(drawer, rect, disk_usage);
     if (theApp.m_taskbar_data.show_status_bar && plugin != nullptr && plugin->GetAPIVersion() >= 6)
     {
         if (item->IsDrawResourceUsageGraph())
@@ -351,6 +354,9 @@ void CTaskBarDlg::DrawPluginItem(IDrawCommon& drawer, IPluginItem* item, CRect r
         label_text_color = theApp.m_taskbar_data.text_colors.begin()->second.label;
         value_text_color = theApp.m_taskbar_data.text_colors.begin()->second.label;
     }
+
+    if (theApp.m_plugins.IsDiskCapacityLow(item))
+        value_text_color = RGB(220, 65, 55);
 
     if (plugin != nullptr && plugin->GetAPIVersion() >= 2)
     {
@@ -1085,7 +1091,8 @@ void CTaskBarDlg::OnRButtonUp(UINT nFlags, CPoint point)
     m_menu_popuped = true;
     m_tool_tips.Pop();
     ITMPlugin* plugin{};
-    bool is_plugin_item_clicked = (CheckClickedItem(point) && m_clicked_item.IsPlugin() && m_clicked_item.PluginItem() != nullptr);
+    bool is_plugin_item_clicked = (CheckClickedItem(point) && m_clicked_item.IsPlugin() && m_clicked_item.PluginItem() != nullptr
+        && !theApp.m_plugins.IsDiskCapacityItem(m_clicked_item.PluginItem()));
     if (is_plugin_item_clicked)
     {
         plugin = theApp.m_plugins.GetPluginByItem(m_clicked_item.PluginItem());

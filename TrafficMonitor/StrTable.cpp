@@ -162,6 +162,17 @@ void CStrTable::ReadStringtableFronIni(const CIniHelper& ini)
     {
         auto& value_map = m_string_table[section];
         ini.GetAllKeyValues(section, value_map);
+        // Older external language files can override embedded translations.
+        if (section == L"text")
+        {
+            auto usage = value_map.find(IDS_HDD_USAGE);
+            if (usage != value_map.end())
+            {
+                if (usage->second == L"硬碟使用量") usage->second = L"硬碟活動率";
+                else if (usage->second == L"硬盘利用率") usage->second = L"磁盘活动率";
+                else if (usage->second == L"Hard Disk usage") usage->second = L"Disk active time";
+            }
+        }
     }
 }
 
